@@ -74,21 +74,44 @@ go run ./snippet/original     # prints Hello only
 go run ./snippet/withwait     # prints Hello, then HERE1
 ```
 
-## What I verified, and what I could not
+## What runs, and what does not
 
-Verified here: both Go loaders build and pass `go vet`; the three snippet variants
-run, and the outputs in `docs/problem3-explanation.md` are the real ones from this
-machine (Go 1.26, Linux 6.1).
+Everything below is from `.github/workflows/record-demo.yml`, which builds on a
+clean ubuntu-latest runner and records the run with asciinema. The recording is
+uploaded as the `demo-cast` artifact on every run, so the claims here are checkable
+rather than asserted.
 
-Not verified here: the two BPF objects were **not compiled and not loaded**. This
-environment has no clang, no `libbpf-dev`, and the session is unprivileged, so
-neither `make` nor a privileged `bpf()` load is possible. The C is written against
-the standard helpers and the verifier rules I know (bounded packet reads, explicit
-IP header length, unrolled byte comparison), but treat it as reviewed code rather
-than demonstrated code until it runs on a machine with clang and root. The first
-thing to check on that machine is `make bpf`; the second is that the verifier
-accepts `processfilter`, whose unrolled loop is the part most likely to need a
-tweak.
+Verified on the runner:
+
+- `make` builds both BPF objects with clang and both Go loaders. No warnings.
+- Problem 1 works end to end. On loopback, with `-port 4040`, curl to 4040 times
+  out and 8080 still answers, and the drop counter climbs. Re-running the same
+  binary and object with `-port 8080` flips it: 4040 answers and 8080 times out.
+  That is the map-write point demonstrated, not described.
+- Problem 3: `go run ./snippet/original` and `./snippet/withwait` both run. In the
+  recorded runs the original sometimes prints Hello only and sometimes Hello plus
+  HERE1, because whether the goroutine gets scheduled before main returns is a
+  race. `withwait` always prints both.
+
+Not demonstrated yet, and recorded as such:
+
+- Problem 2 attaches, loads, and polices the right traffic. The demo runs the
+  client in its own cgroup and network namespace, with the listener in another
+  namespace across a veth pair, and the per-port counter shows every packet to the
+  allowed port allowed and every packet to the forbidden port dropped:
+
+      port 4040: 5 sent, 0 dropped
+      port 8080: 3 sent, 3 dropped
+
+  The client nevertheless receives an HTTP 200 from the forbidden port in the same
+  run. So the drop is counted and the response still arrives, which is not
+  explained yet. Treat problem 2 as working at the hook and unproven at the
+  client, not as a finished demonstration.
+
+Two fixes were needed to get this far, both from the first run on a machine with
+clang: `IPPROTO_TCP` and `IPPROTO_UDP` needed `linux/in.h`, and `processfilter`
+was parsing an Ethernet header that a cgroup/skb program never sees, so it allowed
+every packet.
 
 ## Recording the demo (terminal)
 
