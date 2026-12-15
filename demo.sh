@@ -62,15 +62,22 @@ wait "$PORTDROP_PID" 2>/dev/null || true
 PORTDROP_PID=""
 
 say "problem 2: cgroup/skb egress, only the process named myprocess is policed"
+# The traffic goes to this host's own address rather than 127.0.0.1: loopback
+# delivery happens inside the same syscall, so a drop on the egress hook is not
+# a fair test of a cgroup/skb program.
+HOST_IP=$(hostname -I | awk '{print $1}')
+echo "  this host: $HOST_IP"
 sudo mkdir -p /sys/fs/cgroup/demo
 cat > /tmp/myprocess_client.py <<'PY'
+import os
 import urllib.request
 
-print("    comm=%s cgroup=%s" % (open("/proc/self/comm").read().strip(), open("/proc/self/cgroup").read().strip()))
+host = os.environ.get("HOST_IP", "127.0.0.1")
+print("    comm=%s cgroup=%s host=%s" % (open("/proc/self/comm").read().strip(), open("/proc/self/cgroup").read().strip(), host))
 
 for port in (4040, 8080):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
+        with urllib.request.urlopen(f"http://{host}:{port}/", timeout=3) as r:
             print(f"    myprocess -> {port}: HTTP {r.status}")
     except Exception as exc:
         print(f"    myprocess -> {port}: {type(exc).__name__}: {exc}")
@@ -78,13 +85,13 @@ PY
 # comm is the basename of the binary, so the client runs as a copy called myprocess.
 sudo cp "$(command -v python3)" /tmp/myprocess
 echo "  the same client, run by a process outside the cgroup, can still reach both:"
-python3 /tmp/myprocess_client.py
+HOST_IP="$HOST_IP" python3 /tmp/myprocess_client.py
 
 sudo ./bin/processfilter -cgroup /sys/fs/cgroup/demo -comm myprocess -port 4040 &
 FILTER_PID=$!
 sleep 4
 echo "  now inside the cgroup, as myprocess, with 4040 the one allowed port:"
-sudo bash -c 'echo $$ > /sys/fs/cgroup/demo/cgroup.procs; exec /tmp/myprocess /tmp/myprocess_client.py'
+sudo env HOST_IP="$HOST_IP" bash -c 'echo $$ > /sys/fs/cgroup/demo/cgroup.procs; exec /tmp/myprocess /tmp/myprocess_client.py'
 sleep 3
 sudo kill -INT "$FILTER_PID" || true
 wait "$FILTER_PID" 2>/dev/null || true
