@@ -15,6 +15,17 @@ PORTDROP_PID=""
 FILTER_PID=""
 HTTP1=""
 HTTP2=""
+SRV_NS=aether-srv
+CLI_NS=aether-cli
+SRV_IP=10.200.1.1
+CLI_IP=10.200.1.2
+CG=/sys/fs/cgroup/aether-client
+
+cleanup_ns() {
+  sudo ip netns del "$SRV_NS" 2>/dev/null || true
+  sudo ip netns del "$CLI_NS" 2>/dev/null || true
+  sudo rmdir "$CG" 2>/dev/null || true
+}
 
 cleanup() {
   [ -n "$PORTDROP_PID" ] && sudo kill -INT "$PORTDROP_PID" 2>/dev/null || true
@@ -22,13 +33,13 @@ cleanup() {
   [ -n "$HTTP1" ] && kill "$HTTP1" 2>/dev/null || true
   [ -n "$HTTP2" ] && kill "$HTTP2" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap 'cleanup; cleanup_ns' EXIT
 
 say "build: clang for the two BPF objects, go for the two loaders"
 make
 ls -l bpf/portdrop.bpf.o bpf/processfilter.bpf.o bin/portdrop bin/processfilter
 
-say "two listeners, 4040 and 8080"
+say "two listeners on this host, 4040 and 8080"
 python3 -m http.server 4040 >/dev/null 2>&1 &
 HTTP1=$!
 python3 -m http.server 8080 >/dev/null 2>&1 &
@@ -62,18 +73,33 @@ wait "$PORTDROP_PID" 2>/dev/null || true
 PORTDROP_PID=""
 
 say "problem 2: cgroup/skb egress, only the process named myprocess is policed"
-# The traffic goes to this host's own address rather than 127.0.0.1: loopback
-# delivery happens inside the same syscall, so a drop on the egress hook is not
-# a fair test of a cgroup/skb program.
-HOST_IP=$(hostname -I | awk '{print $1}')
-echo "  this host: $HOST_IP"
-sudo mkdir -p /sys/fs/cgroup/demo
-cat > /tmp/myprocess_client.py <<'PY'
+# Two namespaces joined by a veth pair. The client's packets really leave its
+# namespace and cross the wire, so the egress hook is on the path. A same-host
+# test cannot show this: a packet to the host's own address is delivered over
+# loopback inside the same syscall, before the hook can stop it.
+sudo ip netns add "$SRV_NS"
+sudo ip netns add "$CLI_NS"
+sudo ip link add veth-srv type veth peer name veth-cli
+sudo ip link set veth-srv netns "$SRV_NS"
+sudo ip link set veth-cli netns "$CLI_NS"
+sudo ip -n "$SRV_NS" addr add "$SRV_IP/24" dev veth-srv
+sudo ip -n "$SRV_NS" link set veth-srv up
+sudo ip -n "$SRV_NS" link set lo up
+sudo ip -n "$CLI_NS" addr add "$CLI_IP/24" dev veth-cli
+sudo ip -n "$CLI_NS" link set veth-cli up
+sudo ip -n "$CLI_NS" link set lo up
+echo "  $SRV_NS ($SRV_IP) <-> $CLI_NS ($CLI_IP), joined by a veth pair"
+
+cat > /tmp/myprocess_client.py <<'CLIENT'
 import os
 import urllib.request
 
-host = os.environ.get("HOST_IP", "127.0.0.1")
-print("    comm=%s cgroup=%s host=%s" % (open("/proc/self/comm").read().strip(), open("/proc/self/cgroup").read().strip(), host))
+host = os.environ["HOST_IP"]
+print("    comm=%s cgroup=%s -> %s" % (
+    open("/proc/self/comm").read().strip(),
+    open("/proc/self/cgroup").read().strip(),
+    host,
+))
 
 for port in (4040, 8080):
     try:
@@ -81,17 +107,30 @@ for port in (4040, 8080):
             print(f"    myprocess -> {port}: HTTP {r.status}")
     except Exception as exc:
         print(f"    myprocess -> {port}: {type(exc).__name__}: {exc}")
-PY
+CLIENT
+
 # comm is the basename of the binary, so the client runs as a copy called myprocess.
 sudo cp "$(command -v python3)" /tmp/myprocess
-echo "  the same client, run by a process outside the cgroup, can still reach both:"
-HOST_IP="$HOST_IP" python3 /tmp/myprocess_client.py
+sudo mkdir -p "$CG"
+printf '#!/bin/bash\necho $$ > %s/cgroup.procs\nexec /tmp/myprocess /tmp/myprocess_client.py\n' "$CG" > /tmp/in_ns.sh
+sudo chmod +x /tmp/in_ns.sh
 
-sudo ./bin/processfilter -cgroup /sys/fs/cgroup/demo -comm myprocess -port 4040 &
+sudo ip netns exec "$SRV_NS" python3 -m http.server 4040 >/dev/null 2>&1 &
+HTTP1=$!
+sudo ip netns exec "$SRV_NS" python3 -m http.server 8080 >/dev/null 2>&1 &
+HTTP2=$!
+sleep 3
+echo "  listeners in $SRV_NS:"
+sudo ip netns exec "$SRV_NS" ss -ltn 2>/dev/null | grep -E ':(4040|8080)' || true
+
+echo "  before the filter, the client in $CLI_NS, as myprocess, reaches both ports:"
+sudo ip netns exec "$CLI_NS" env HOST_IP="$SRV_IP" bash /tmp/in_ns.sh
+
+sudo ./bin/processfilter -cgroup "$CG" -comm myprocess -port 4040 &
 FILTER_PID=$!
 sleep 4
-echo "  now inside the cgroup, as myprocess, with 4040 the one allowed port:"
-sudo env HOST_IP="$HOST_IP" bash -c 'echo $$ > /sys/fs/cgroup/demo/cgroup.procs; exec /tmp/myprocess /tmp/myprocess_client.py'
+echo "  after the filter, on the same cgroup: only 4040 should answer"
+sudo ip netns exec "$CLI_NS" env HOST_IP="$SRV_IP" bash /tmp/in_ns.sh
 sleep 3
 sudo kill -INT "$FILTER_PID" || true
 wait "$FILTER_PID" 2>/dev/null || true
