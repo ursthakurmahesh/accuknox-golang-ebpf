@@ -1,0 +1,44 @@
+name: record-demo
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - demo.sh
+      - .github/workflows/record-demo.yml
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install the build and recording toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-tools-common
+          sudo apt-get install -y "linux-tools-$(uname -r)" || echo "no linux-tools package for $(uname -r), not needed for the build"
+          sudo apt-get install -y asciinema
+
+      - name: Record the demo
+        run: |
+          asciinema --version
+          sudo -v
+          asciinema rec --overwrite --command "bash demo.sh" /tmp/demo.cast
+          ls -l /tmp/demo.cast
+
+      - name: Upload the recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-cast
+          path: /tmp/demo.cast
+          if-no-files-found: error
