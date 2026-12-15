@@ -32,6 +32,35 @@ struct {
 	__type(value, __u16);
 } allowed_port SEC(".maps");
 
+// Diagnostic only: per destination port, how many packets this process sent and
+// how many of them were dropped, so the demo can show which flow is policed.
+struct port_stat {
+	__u64 seen;
+	__u64 dropped;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 128);
+	__type(key, __u16);
+	__type(value, struct port_stat);
+} port_stats SEC(".maps");
+
+static __always_inline void note_port(__u16 dport, int dropped)
+{
+	struct port_stat *st = bpf_map_lookup_elem(&port_stats, &dport);
+	if (!st) {
+		struct port_stat fresh = {};
+		bpf_map_update_elem(&port_stats, &dport, &fresh, BPF_NOEXIST);
+		st = bpf_map_lookup_elem(&port_stats, &dport);
+	}
+	if (!st)
+		return;
+	__sync_fetch_and_add(&st->seen, 1);
+	if (dropped)
+		__sync_fetch_and_add(&st->dropped, 1);
+}
+
 // 1 = let the process still resolve names on UDP/53, 0 = block that too.
 // Defaulting this on keeps the demo from breaking DNS for the test process.
 struct {
@@ -101,10 +130,14 @@ int processfilter(struct __sk_buff *skb)
 		if ((void *)(tcp + 1) > data_end)
 			return 1;
 
+		__u16 dport = bpf_ntohs(tcp->dest);
 		__u16 *port = bpf_map_lookup_elem(&allowed_port, &zero);
-		if (port && bpf_ntohs(tcp->dest) == *port)
+		if (port && dport == *port) {
+			note_port(dport, 0);
 			return 1; // the one allowed port
+		}
 
+		note_port(dport, 1);
 		count_drop();
 		return 0; // everything else this process sends is dropped
 	}

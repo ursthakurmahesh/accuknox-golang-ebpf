@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ type processFilterObjects struct {
 	AllowedPort *ebpf.Map     `ebpf:"allowed_port"`
 	AllowDNS    *ebpf.Map     `ebpf:"allow_dns"`
 	DropCount   *ebpf.Map     `ebpf:"drop_count"`
+	PortStats   *ebpf.Map     `ebpf:"port_stats"`
 	Program     *ebpf.Program `ebpf:"processfilter"`
 }
 
@@ -64,6 +66,7 @@ func main() {
 	defer objs.AllowedPort.Close()
 	defer objs.AllowDNS.Close()
 	defer objs.DropCount.Close()
+	defer objs.PortStats.Close()
 
 	var name [16]byte
 	copy(name[:], *comm)
@@ -107,6 +110,7 @@ func main() {
 		case <-ticker.C:
 			if *interval > 0 {
 				fmt.Println(fmt.Sprintf("dropped %d packets so far", readCounter(objs.DropCount)))
+				printPortStats(objs.PortStats)
 			}
 		}
 	}
@@ -122,4 +126,24 @@ func readCounter(m *ebpf.Map) uint64 {
 		total += value
 	}
 	return total
+}
+
+// printPortStats shows, per destination port, how many packets the policed
+// process sent and how many were dropped. It is a diagnostic: it answers "which
+// flow is being dropped" without guessing.
+func printPortStats(m *ebpf.Map) {
+	var key uint16
+	var stat struct {
+		Seen    uint64
+		Dropped uint64
+	}
+	var rows []string
+	iter := m.Iterate()
+	for iter.Next(&key, &stat) {
+		rows = append(rows, fmt.Sprintf("    port %d: %d sent, %d dropped", key, stat.Seen, stat.Dropped))
+	}
+	sort.Strings(rows)
+	for _, row := range rows {
+		fmt.Println(row)
+	}
 }
