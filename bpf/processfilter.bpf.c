@@ -82,14 +82,14 @@ int processfilter(struct __sk_buff *skb)
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
 
-	struct ethhdr *eth = data;
-	if ((void *)(eth + 1) > data_end)
-		return 1;
-	if (eth->h_proto != bpf_htons(ETH_P_IP))
-		return 1;
-
-	struct iphdr *ip = (void *)(eth + 1);
+	// A cgroup/skb program is handed the packet from the IP header onwards:
+	// there is no Ethernet header on this hook. Parsing one here read the IP
+	// header's own first bytes as an ethertype, so nothing ever matched and
+	// every packet was allowed through.
+	struct iphdr *ip = data;
 	if ((void *)(ip + 1) > data_end)
+		return 1;
+	if (ip->version != 4)
 		return 1;
 
 	__u32 ihl = ip->ihl * 4;
