@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - demo.sh
+      - bpf/**
+      - cmd/**
       - .github/workflows/record-demo.yml
 
 permissions:
