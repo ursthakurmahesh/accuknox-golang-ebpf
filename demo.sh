@@ -112,8 +112,11 @@ CLIENT
 # comm is the basename of the binary, so the client runs as a copy called myprocess.
 sudo cp "$(command -v python3)" /tmp/myprocess
 sudo mkdir -p "$CG"
-printf '#!/bin/bash\necho $$ > %s/cgroup.procs\nexec /tmp/myprocess /tmp/myprocess_client.py\n' "$CG" > /tmp/in_ns.sh
+# The cgroup move happens before entering the namespace: ip netns exec builds a
+# private mount namespace, and the cgroup files are not reachable from inside it.
+printf '#!/bin/bash\nset -e\necho $$ > %s/cgroup.procs\nexec ip netns exec %s env HOST_IP=%s /tmp/myprocess /tmp/myprocess_client.py\n' "$CG" "$CLI_NS" "$SRV_IP" > /tmp/in_ns.sh
 sudo chmod +x /tmp/in_ns.sh
+sudo ls -l "$CG" | head -3
 
 sudo ip netns exec "$SRV_NS" python3 -m http.server 4040 >/dev/null 2>&1 &
 HTTP1=$!
@@ -124,13 +127,13 @@ echo "  listeners in $SRV_NS:"
 sudo ip netns exec "$SRV_NS" ss -ltn 2>/dev/null | grep -E ':(4040|8080)' || true
 
 echo "  before the filter, the client in $CLI_NS, as myprocess, reaches both ports:"
-sudo ip netns exec "$CLI_NS" env HOST_IP="$SRV_IP" bash /tmp/in_ns.sh
+sudo bash /tmp/in_ns.sh
 
 sudo ./bin/processfilter -cgroup "$CG" -comm myprocess -port 4040 &
 FILTER_PID=$!
 sleep 4
 echo "  after the filter, on the same cgroup: only 4040 should answer"
-sudo ip netns exec "$CLI_NS" env HOST_IP="$SRV_IP" bash /tmp/in_ns.sh
+sudo bash /tmp/in_ns.sh
 sleep 3
 sudo kill -INT "$FILTER_PID" || true
 wait "$FILTER_PID" 2>/dev/null || true
