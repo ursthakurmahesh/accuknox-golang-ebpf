@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// Problem 2: for one process name, allow TCP only to a given port and drop the
+// process's traffic to every other port.
+//
+// A tc classifier cannot answer "which process sent this?" — it runs against the
+// packet, not against a task. A cgroup/skb program runs on the sendmsg path, in
+// the context of the task that is sending, so bpf_get_current_comm() identifies
+// the process. That is why this one attaches to a cgroup instead of an interface.
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+// The process to police, as it appears in /proc/<pid>/comm (15 chars, NUL padded).
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, char[16]);
+} target_comm SEC(".maps");
+
+// The single TCP port that process is still allowed to reach.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u16);
+} allowed_port SEC(".maps");
+
+// 1 = let the process still resolve names on UDP/53, 0 = block that too.
+// Defaulting this on keeps the demo from breaking DNS for the test process.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} allow_dns SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} drop_count SEC(".maps");
+
+static __always_inline void count_drop(void)
+{
+	__u32 zero = 0;
+	__u64 *counter = bpf_map_lookup_elem(&drop_count, &zero);
+	if (counter)
+		__sync_fetch_and_add(counter, 1);
+}
+
+SEC("cgroup_skb/egress")
+int processfilter(struct __sk_buff *skb)
+{
+	__u32 zero = 0;
+
+	char *wanted = bpf_map_lookup_elem(&target_comm, &zero);
+	if (!wanted || wanted[0] == 0)
+		return 1; // nothing configured: police nobody
+
+	char comm[16] = {};
+	if (bpf_get_current_comm(&comm, sizeof(comm)) != 0)
+		return 1;
+
+	// Compare the configured name with this task's name, byte by byte, bounded
+	// so the verifier can unroll it.
+#pragma unroll
+	for (int i = 0; i < 15; i++) {
+		if (wanted[i] != comm[i])
+			return 1; // a different process: leave its traffic alone
+		if (wanted[i] == 0)
+			break;    // both strings ended together: it is our process
+	}
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return 1;
+	if (eth->h_proto != bpf_htons(ETH_P_IP))
+		return 1;
+
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end)
+		return 1;
+
+	__u32 ihl = ip->ihl * 4;
+	if (ihl < sizeof(*ip))
+		return 1;
+
+	if (ip->protocol == IPPROTO_TCP) {
+		struct tcphdr *tcp = (void *)ip + ihl;
+		if ((void *)(tcp + 1) > data_end)
+			return 1;
+
+		__u16 *port = bpf_map_lookup_elem(&allowed_port, &zero);
+		if (port && bpf_ntohs(tcp->dest) == *port)
+			return 1; // the one allowed port
+
+		count_drop();
+		return 0; // everything else this process sends is dropped
+	}
+
+	if (ip->protocol == IPPROTO_UDP) {
+		struct udphdr *udp = (void *)ip + ihl;
+		if ((void *)(udp + 1) > data_end)
+			return 1;
+
+		__u32 *dns = bpf_map_lookup_elem(&allow_dns, &zero);
+		if (dns && *dns && bpf_ntohs(udp->dest) == 53)
+			return 1;
+
+		count_drop();
+		return 0;
+	}
+
+	// ICMP and anything else from that process: drop too. Comment this out if
+	// you want the demo process to keep pinging.
+	count_drop();
+	return 0;
+}
+
+char _license[] SEC("license") = "GPL";
