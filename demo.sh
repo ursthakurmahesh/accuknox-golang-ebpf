@@ -96,3 +96,6 @@ go run ./snippet/withwait
 echo "  HERE1 only shows up once main lives long enough for the worker to run."
 
 say "done"
+# asciinema exits 0 even when the recorded command fails, so the workflow checks
+# for this marker instead of trusting its exit status.
+touch /tmp/demo.ok

@@ -32,8 +32,11 @@ jobs:
         run: |
           asciinema --version
           sudo -v
+          rm -f /tmp/demo.ok
           asciinema rec --overwrite --command "bash demo.sh" /tmp/demo.cast
           ls -l /tmp/demo.cast
+          # asciinema returns 0 even if the demo failed, so the marker is the real signal
+          test -f /tmp/demo.ok
 
       - name: Upload the recording
         if: always()
