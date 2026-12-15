@@ -66,6 +66,8 @@ sudo mkdir -p /sys/fs/cgroup/demo
 cat > /tmp/myprocess_client.py <<'PY'
 import urllib.request
 
+print("    comm=%s cgroup=%s" % (open("/proc/self/comm").read().strip(), open("/proc/self/cgroup").read().strip()))
+
 for port in (4040, 8080):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
