@@ -2,7 +2,12 @@
 # The demo from the README, run end to end on a host that has clang and root.
 # Nothing here is staged: every line is the real command, and the output is
 # whatever the kernel actually did.
-set -u
+#
+# -e matters: a failed build must fail this script, so the job goes red instead
+# of producing a recording of a demo that never ran. The few commands that are
+# allowed to fail (a curl that should time out, a kill of an already-dead
+# process) say so explicitly with || true or an echo fallback.
+set -eu
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -12,10 +17,10 @@ HTTP1=""
 HTTP2=""
 
 cleanup() {
-  [ -n "$PORTDROP_PID" ] && sudo kill -INT "$PORTDROP_PID" 2>/dev/null
-  [ -n "$FILTER_PID" ] && sudo kill -INT "$FILTER_PID" 2>/dev/null
-  [ -n "$HTTP1" ] && kill "$HTTP1" 2>/dev/null
-  [ -n "$HTTP2" ] && kill "$HTTP2" 2>/dev/null
+  [ -n "$PORTDROP_PID" ] && sudo kill -INT "$PORTDROP_PID" 2>/dev/null || true
+  [ -n "$FILTER_PID" ] && sudo kill -INT "$FILTER_PID" 2>/dev/null || true
+  [ -n "$HTTP1" ] && kill "$HTTP1" 2>/dev/null || true
+  [ -n "$HTTP2" ] && kill "$HTTP2" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -41,8 +46,8 @@ curl -s -o /dev/null -w '  localhost:4040 -> HTTP %{http_code}\n' --max-time 3 h
 echo "  and 8080, which the program does not touch:"
 curl -s -o /dev/null -w '  localhost:8080 -> HTTP %{http_code}\n' --max-time 3 http://localhost:8080/ || echo "  localhost:8080 -> no answer"
 sleep 3
-sudo kill -INT "$PORTDROP_PID"
-wait "$PORTDROP_PID" 2>/dev/null
+sudo kill -INT "$PORTDROP_PID" || true
+wait "$PORTDROP_PID" 2>/dev/null || true
 PORTDROP_PID=""
 
 say "same binary, same object, -port 8080 this time: the port is a map write, not a rebuild"
@@ -52,8 +57,8 @@ sleep 4
 curl -s -o /dev/null -w '  localhost:4040 -> HTTP %{http_code}\n' --max-time 3 http://localhost:4040/ || echo "  localhost:4040 -> no answer"
 curl -s -o /dev/null -w '  localhost:8080 -> HTTP %{http_code}\n' --max-time 3 http://localhost:8080/ || echo "  localhost:8080 -> timed out, the packets were dropped"
 sleep 3
-sudo kill -INT "$PORTDROP_PID"
-wait "$PORTDROP_PID" 2>/dev/null
+sudo kill -INT "$PORTDROP_PID" || true
+wait "$PORTDROP_PID" 2>/dev/null || true
 PORTDROP_PID=""
 
 say "problem 2: cgroup/skb egress, only the process named myprocess is policed"
@@ -79,8 +84,8 @@ sleep 4
 echo "  now inside the cgroup, as myprocess, with 4040 the one allowed port:"
 sudo bash -c 'echo $$ > /sys/fs/cgroup/demo/cgroup.procs; exec /tmp/myprocess /tmp/myprocess_client.py'
 sleep 3
-sudo kill -INT "$FILTER_PID"
-wait "$FILTER_PID" 2>/dev/null
+sudo kill -INT "$FILTER_PID" || true
+wait "$FILTER_PID" 2>/dev/null || true
 FILTER_PID=""
 
 say "problem 3: the goroutine, with and without the wait"
